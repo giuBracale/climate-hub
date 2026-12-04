@@ -1,6 +1,6 @@
 # Climate Hub
 
-REST API that ingests World Bank GDP, population and CO₂ data for 28 countries, serves it to a web frontend, and attaches a Claude-generated insight to each country.
+Emissions, GDP and population for 28 countries from 1970 to today, served by a REST API to a web frontend in three languages. Each country gets a short AI-written insight that is generated offline by a local LLM and checked against the data before it is published.
 
 **Live: https://climatehub.it**
 
@@ -11,194 +11,110 @@ REST API that ingests World Bank GDP, population and CO₂ data for 28 countries
 
 ```mermaid
 flowchart TD
-    WB["World Bank Open Data API<br/>3 indicators × 28 countries"]
-    ING["Ingestion job<br/>worldbank-ingestion.job.ts"]
-    RAW["Raw JSON snapshots<br/>data/raw/{country}/{indicator}.json"]
-    PROC["Processing pipeline<br/>merge by year → createMany(skipDuplicates)"]
-    MET["Metrics job<br/>growth %, skipped if dataset hash unchanged"]
-    DB[("PostgreSQL (Supabase)<br/>ClimateData · ClimateMetrics · insights<br/>Feedback · OtpCode")]
-    API["Express 5 + TypeScript API (Render)<br/>controllers → services → IClimateRepository"]
-    WEB["React frontend (Vercel)<br/>climatehub.it"]
+WB["World Bank Open Data API<br/>3 indicators × 28 countries"]
+ING["Ingestion job<br/>worldbank-ingestion.job.ts"]
+RAW["Raw JSON snapshots<br/>data/raw/{country}/{indicator}.json"]
+PROC["Processing pipeline<br/>merge by year → createMany(skipDuplicates)"]
+MET["Metrics job<br/>growth %, skipped if dataset hash unchanged"]
+DB[("PostgreSQL (Supabase)<br/>ClimateData · ClimateMetrics · insights<br/>Feedback · OtpCode")]
+API["Express 5 + TypeScript API (Render)<br/>controllers → services → IClimateRepository"]
+WEB["React frontend (Vercel)<br/>prerendered pages in it / en / es"]
 
-    GEN["Batch script, run locally<br/>npm run insights:generate"]
-    AI["ai-processor, run locally<br/>Python FastAPI · POST /analyze"]
-    CLAUDE["Claude API<br/>claude-sonnet-4-6"]
+GEN["Batch run, local<br/>dry run → review → promotion script"]
+AI["ai-processor, local<br/>stats in code · prompt · validator · selector"]
+LLM["LLM provider<br/>Llama 3.1 8B via Ollama (default)<br/>or Claude"]
 
-    MAIL["Resend<br/>OTP + notification emails"]
-    CRON["node-cron<br/>weekly feedback job"]
+MAIL["Resend<br/>OTP + notification emails"]
 
-    WB --> ING --> RAW --> PROC --> DB
-    DB --> MET --> DB
-    DB --> API --> WEB
+WB --> ING --> RAW --> PROC --> DB
+DB --> MET --> DB
+DB --> API --> WEB
 
-    DB -- "records per country" --> GEN
-    GEN -- "country + yearly series" --> AI --> CLAUDE
-    AI -- "validated insight text" --> GEN
-    GEN -- "upsert by country" --> DB
+DB -- "yearly series per country" --> GEN
+GEN --> AI
+AI -- "up to 3 attempts" --> LLM
+AI -- "validated, complete text" --> GEN
+GEN -- "upsert by country, after backup and review" --> DB
 
-    WEB -- "POST /feedback/otp/*, POST /feedback" --> API
-    API --> MAIL
-    CRON --> DB
+WEB -- "POST /feedback/otp/*, POST /feedback" --> API
+API --> MAIL
 ```
 
-The deployed system is the Express API, the Supabase database and the React frontend. The Python ai-processor is not deployed: it runs on a developer machine (or in Docker Compose) only while insights are regenerated.
-
-**Layers (backend repo):**
-
-- `src/modules/climate/api`: Express routes, controllers, request/response DTOs, validators. Controllers only map HTTP to service calls and throw typed `AppError`s.
-- `src/modules/climate/application`: services, use cases, and the `IClimateRepository` port. No Prisma imports except the generated row type.
-- `src/modules/infrastructure`: Prisma client, repository implementations, World Bank HTTP client.
-- `src/modules/feedback`: OTP-verified feedback form (domain schemas, OTP service, Resend client, cron job).
-- `src/jobs`, `src/modules/*/pipelines`, `scripts/`: offline jobs run from the CLI (ingest, process, metrics, insights).
-- `ai-processor/`: Python FastAPI service that computes the key figures, builds the prompt, calls Claude and validates the answer.
-
-## Key design decisions
-
-- **Insights are pre-generated, not created per visit.** `GET /api/countries/:country/insights` is a primary-key read on the `insights` table. Claude is called once per country per refresh (28 countries, up to 2 calls each), so cost is paid once per country, not once per page view, and request latency is one DB read. The web service holds no Anthropic key, and an LLM outage can't break a page load.
-- **Repository port + factory injection.** `createClimateService(repo: IClimateRepository)` takes its data source as an argument. Production wires in the Prisma implementation; service tests pass a fake of `jest.fn()`s, so trend logic and edge cases (single-year countries, zero/null baselines) are tested without a database.
-- **Lazy Resend client.** The email client is created on first use (`getResend()`), not at import time. Importing the feedback module, and therefore the whole app in tests, no longer requires `RESEND_API_KEY`.
-- **Rerunnable ingestion.** Raw World Bank responses are written to disk and merged in a separate step, so a parsing change doesn't require re-downloading. Inserts use `skipDuplicates` on the `(country, year)` unique key. The metrics job stores an MD5 hash of each country's dataset (change detection only) and skips unchanged countries.
-- **Unauthenticated feedback without spam.** Submitters verify their email with a 6-digit OTP (10-minute TTL, max 3 active codes per email), which yields an HMAC-signed token (15-minute TTL, `timingSafeEqual`) required on `POST /feedback`. Plus a honeypot field and rate limits keyed on IP + email.
+The deployed system is the Express API, the Supabase database and the React frontend. The Python ai-processor is not deployed: it runs on a developer machine only while insights are regenerated, and the web service holds no LLM key.
 
 ## LLM output you can trust
 
-**The bug.** A dry run of insight generation produced fluent but wrong arithmetic. For Italy the model wrote that per-capita CO₂ falling from 8.17 t to 5.08 t was "less than half"; it is 62% of the starting value. For Germany it wrote that GDP "nearly doubled"; nominal GDP went from $3.05T to $5.05T, +65.8%. Both figures were checked against the database. The model was given a table of yearly values and left to derive comparisons itself.
+**The rule: the model never computes.** Code computes every figure, the model only writes two sentences around them, and a deterministic validator decides whether those sentences may reach the database.
 
-**The fix.** The model no longer does arithmetic:
+1. **Facts computed in code** (`app/stats.py`): total CO₂ change over 1970–2024, the peak year and value, and the change since the peak. The narrative angle is chosen by code from the figures, not by the model:
+   - **PEAK**: emissions peaked and have fallen since (26 of 28 countries);
+   - **TRAJECTORY**: the latest year is the highest, so there is no peak yet (India);
+   - **DECLINE**: the highest value is the first year of the series, which is *not* a confirmed peak (Sweden).
+2. **Prompt** (v6): a data-journalist voice, two worked examples, and format rules written with placeholders, so no real figure can leak from the prompt into another country's text. The insights cover CO₂ only: earlier versions drew conclusions about "decoupling" from nominal GDP, which mixes in inflation and exchange rates, and that is now rejected outright.
+3. **Validator** (`app/check.py`), rejecting any text where:
+   - a number is not one of the provided figures, written with the same decimals (`88%` for a provided `88.0%` is rejected);
+   - the verb contradicts the sign of the change ("fell 0.0%", "rose" for a decline);
+   - "peak" is used when the peak is not confirmed (first or last year of the series);
+   - the PEAK angle omits the peak year, the peak value or the change since the peak;
+   - "since then" / "since 2005" is not in the present perfect, or a figure is left dangling at the end of a sentence;
+   - ratio words ("half", "doubled") or emphatic words ("staggering", "dramatic") appear.
+4. **Retry and selection (best-of-n).** On failure the model gets its own text back with the list of problems and is asked to fix only those. Up to three attempts are made (fixed seeds, temperature 0.3); the selector discards anything the validator rejects and prefers the text that is *complete* according to the computed facts. If no attempt is valid, the old insight stays in place: nothing unverified is published.
 
-1. **Stats computed in code** (`app/stats.py`): % change of total CO₂, per-capita CO₂ and nominal GDP over the last 20 years; peak year and value for total and per-capita CO₂, computed over the full series; change since the peak; a decoupling flag (GDP up while CO₂ down). A peak on the first available year is marked "NOT a confirmed peak".
-2. **Prompt rules**: use only the numbers provided, never compute new ones, no ratio words, always say "nominal GDP". Each narrative angle (decoupling, peak, trajectory) is only allowed when the computed figures support it.
-3. **Post-generation check** (`app/check.py`): every number in the answer must match a provided figure, allowing for the rounding it was written with ("39%" matches −39.2%, "$5.05 trillion" matches $5.05T). Ratio words like "half", "doubled", "twice" or "3-fold" are rejected outright, since they carry no digits.
-4. **One retry**: on a mismatch the model gets its own answer back plus the list of problems as a correction hint. If the second answer still fails, `/analyze` returns `422 INSIGHT_VALIDATION_FAILED` with the problems, the failure is logged, and the batch script marks that country failed and moves on. Nothing unverified reaches the database.
+**What the validator caught in the final run.** On the first attempt the model invented figures that were not provided ("38.6", "1.9") and miscopied others ("138.7" for 138.6). Every one was rejected before reaching the database.
 
-```python
-# ai-processor/app/check.py
-def _matches(written: Number, provided: Number) -> bool:
-    """True if `written` is `provided` rounded to the precision it was written with."""
-    tolerance = 0.5 * 10 ** -written.decimals * written.scale
-    return abs(abs(written.scaled) - abs(provided.scaled)) <= tolerance * (1 + 1e-9)
+**Evaluation.** Each prompt change was measured, not eyeballed:
 
+- **Targets**: a reference text, required figures and forbidden phrases for all 28 countries, written from the computed facts and passed through the validator first (no false positives).
+- **Synthetic countries**: 9 invented series covering cases the real data doesn't have yet: peak in the last year, peak in the first year, ~0% change, a fall over 80%, tied peaks, values under 1 Mt and over 5000 Mt, a series starting after 1970, a flat series.
+- **Fixed seeds**, so two prompt versions are compared on the same draws.
+- **Stop criteria fixed in advance**: 0 failures and 100% conformity to the targets. Validator rules were frozen before the last rounds; only truth-related holes were still closed afterwards (e.g. "peaked in 2024" for a country that has not peaked yet).
 
-def find_problems(text: str, allowed: List[Number]) -> List[str]:
-    problems = []
-    for number in extract_numbers(text):
-        if not any(_matches(number, provided) for provided in allowed):
-            problems.append(f'"{number.text}" is not one of the provided figures')
-    for match in _RATIO_WORDS.finditer(text):
-        problems.append(f'"{match.group(0)}" states a ratio you computed; quote the provided percentage instead')
-    return list(dict.fromkeys(problems))
-
-# ai-processor/app/insight.py — generate_insight()
-    text, problems = _complete(client, messages)
-    problems += find_problems(text, allowed)
-
-    if problems:
-        if text:
-            messages.append({"role": "assistant", "content": text})
-        messages.append({"role": "user", "content": correction_hint(problems)})
-
-        text, problems = _complete(client, messages)
-        problems += find_problems(text, allowed)
-
-        if problems:
-            raise InsightValidationError(problems)
-```
-
-The tests use both reported sentences as fixtures: "less than half" and "nearly doubled" are rejected, and a true but computed "62%" is rejected too, because it is not a provided figure. A fake client covers the paths with no retry, a successful retry, and failure after the retry.
-
-**Result.** A dry run on ITA, DEU and FRA passed validation, and all 28 insights were regenerated in production on 2026-10-31. Italy, before: per-capita CO₂ falling to 62% of its starting value was described as "less than half". After: "Emissions peaked at 493.1 Mt in 2005 and have since dropped 39.3%, reaching 299.2 Mt in 2024."
-
-**What it still doesn't catch:**
-
-- Numbers written as words ("two decades", "a third").
-- A correct number attached to the wrong label, e.g. the per-capita change quoted as the change in total emissions.
-- Claims that contain no numbers at all ("emissions fell sharply"). These are constrained by the prompt rules, not by the check.
-
-## Key code: insight batch script
-
-The script reads each country's series, sends it to the AI service, and upserts the result. `--dry-run` prints insights without writing; `--countries ITA,DEU` limits the run. One country failing doesn't stop the batch.
-
-```ts
-// scripts/generate-insights.ts
-const { insight, records_analyzed } = await analyze({
-  country,
-  data: records.map(r => ({
-    year: String(r.year),
-    gdp: r.gdp,
-    population: r.population,
-    co2: r.co2
-  }))
-})
-
-if (options.dryRun) {
-  log(`${prefix} — ${records_analyzed} records analyzed\n${insight}\n`)
-} else {
-  await prisma.insight.upsert({
-    where: { country },
-    create: { country, insight, recordsAnalyzed: records_analyzed },
-    update: { insight, recordsAnalyzed: records_analyzed, generatedAt: new Date() }
-  })
-  log(`${prefix} — done`)
-}
-```
-
-## Key code: repository port and injection
-
-```ts
-// src/modules/climate/application/ports/climate-repository.port.ts
-export interface IClimateRepository {
-  getByCountry(country: string): Promise<ClimateData[]>
-  countByCountry(country: string): Promise<number>
-  getLatestValid(country: string): Promise<ClimateData | null>
-  getByCountryAndYear(country: string, year: number): Promise<ClimateData | null>
-  saveMany(data: ClimateData[]): Promise<void>
-  getTrendBounds(country: string): Promise<{ first: ClimateData; last: ClimateData } | null>
-}
-
-// src/modules/climate/api/climate.controller.ts
-const climateService = createClimateService(climateRepository)
-```
-
-## Verified
-
-Recorded on 2026-10-31, backend at `main` after PR #2 was merged, Node 20.20.2.
-
-| Check | Result | Command |
-|---|---|---|
-| Type check (strict) | 0 errors | `npx tsc --noEmit` |
-| Lint | 0 problems | `npx eslint .` |
-| API tests (Jest + ts-jest + Supertest) | 86 passed, 12 suites, ~4.8 s | `npm test` |
-| Production build | succeeds | `npm run build` (`prisma generate && tsc && tsc-alias`) |
-| ai-processor tests (stdlib unittest) | 21 passed: stats 9, check + retry 10, route logging 2 | `venv/bin/python -m unittest discover -s tests -t .` |
-| Commits, backend | 91 (89 excluding merges), Mar–Oct 2026 | `git rev-list --count HEAD` |
-| Commits, frontend | 42, Jun–Sep 2026 | `git rev-list --count HEAD` |
-| Merged PRs, backend | 2: #1 test suite and lint, #2 insight units and number validation | `gh pr list --state merged` |
-| Insights regenerated with validation | 28/28, 2026-10-31 | `npm run insights:generate` (after a `--dry-run` on ITA, DEU, FRA) |
-
-Tests that need a database: 4 cases in `tests/unit/api/climate-data-api.test.ts` (dataset, latest, trend, specific year) run Supertest against the real app and read the database configured in `.env`. The other 82 Jest tests and all Python tests run without a database, network or API key.
-
-| Item | Value |
+| Run (2026-12-04) | Result |
 |---|---|
-| HTTP endpoints, API | 11: 6 under `/api`, 3 under `/feedback`, `/health`, `/` |
-| HTTP endpoints, AI service | 2: `POST /analyze`, `GET /health` |
-| Indicators | GDP (`NY.GDP.MKTP.CD`, current US$), population (`SP.POP.TOTL`), CO₂ (`EN.GHG.CO2.MT.CE.AR5`) |
-| Countries | 28 (17 Europe, 3 North America, 3 South America, 3 Asia, 2 Oceania) |
-| DB migrations | 6 |
-| Frontend locales | 3 (en, it, es) |
+| Loop set: 5 real + 9 synthetic countries × 2 seeds | 0 failed, 28/28 conformant, 24/28 on the first attempt |
+| All 28 real countries × 2 seeds | 36/56 first attempt, 18 after retry, 2 failed |
+| After best-of-n selection | 28/28 valid and complete (one country needed the third seed) |
+| Promoted to production | 28/28, checked one by one against the API |
 
-## Tech stack and deployment
+**Italy, now:** "In Italy, total CO₂ emissions fell 4.9% between 1970 and 2024. They peaked in 2005 at 493.1 Mt and have fallen 39.3% since then."
 
-- **API:** TypeScript, Node 20, Express 5, Prisma 5, Zod, pino, helmet, express-rate-limit, node-cron, Resend, Swagger UI (`/api-docs`). Runs on Render as a web service (`npm run build`, then `node dist/src/index.js`).
-- **Database:** Supabase Postgres in production. The transaction pooler serves runtime queries; the direct connection is used for `prisma migrate deploy`.
-- **AI service:** Python 3.11, FastAPI, Pydantic, Anthropic SDK. Not deployed: run locally for batch insight generation.
+**What it still doesn't catch:** numbers written as words, and a correct number attached to the wrong label. The texts are in English only.
+
+## Key design decisions
+
+- **Insights are pre-generated, not created per visit.** `GET /api/countries/:country/insights` is a primary-key read. The LLM runs locally once per data refresh, so a page load never depends on a model or an API key.
+- **Promotion is a reviewed copy, not a regeneration in production.** Texts are generated and validated against a local database restored from a sanitized production backup, reviewed, and copied with a one-off script that refuses to run without an explicit target, prints a dry run first and writes in a single transaction, after a fresh backup.
+- **Provider-agnostic core.** Facts, validator, selector and evaluation are the same for every model; only the transport and generation parameters differ between Ollama and Claude.
+- **Repository port + factory injection.** `createClimateService(repo: IClimateRepository)` takes its data source as an argument, so services are tested with fakes and no database.
+- **Rerunnable ingestion.** Raw World Bank responses are stored on disk and merged in a separate step; inserts are idempotent on `(country, year)`, and the metrics job skips countries whose dataset hash hasn't changed.
+- **Unauthenticated feedback without abuse.** Email verification with a 6-digit OTP and an HMAC-signed, time-limited token; a per-IP limit on code requests plus a global daily cap counted from the database, so it survives restarts. No IP address is stored.
+
+## Frontend
+
+- **Localized URLs** (`/it`, `/en`, `/es`) with `hreflang`, canonical and per-language titles and descriptions; `/` redirects by browser language.
+- **Prerendered HTML** for every page and language (105 files), hydrated by React, so crawlers see real content without JavaScript; unknown URLs return a real 404.
+- **Locale-aware numbers** (`4.632,16 Mt`, `2,38 mld $`, `11,1 %`) with scale words in the translation files, not in code.
+- Sitemap and robots.txt generated at build time from the same route table.
+
+## Quality and security
+
+- **CI on every PR**: type check, lint, tests and build for API, ai-processor and frontend.
+- **Tests** at 2026-12-04: 111 API, 155 ai-processor, 462 frontend.
+- **Security audit** run by a dedicated agent on read-only clones of `main`: secrets scan of the full git history (clean), dependency audit split by runtime vs dev, CORS, headers, error leakage and abuse of the feedback flow. Findings are tracked and fixed through normal PRs (e.g. the per-IP and daily limits on OTP emails above).
+
+## Tech stack
+
+- **API:** TypeScript, Node 24 on Render, Express 5, Prisma 5, Zod, pino, helmet, express-rate-limit, Resend, Swagger UI (`/api-docs`).
+- **Database:** Supabase Postgres; a local Docker Postgres restored from a sanitized backup for development and tests.
+- **AI service:** Python, FastAPI, Pydantic; Ollama (Llama 3.1 8B) by default, Anthropic SDK as an alternative provider.
 - **Frontend (separate repo):** React 19, Vite, TanStack Query, Recharts, Tailwind CSS v4, i18next. Hosted on Vercel.
-- **Local:** Docker Compose runs Postgres, the AI service and the API, with healthcheck-gated startup and migrations on boot.
+- **Indicators:** GDP (`NY.GDP.MKTP.CD`, current US$), population (`SP.POP.TOTL`), CO₂ (`EN.GHG.CO2.MT.CE.AR5`); 28 countries, 1970–2024.
 
 ## Known limitations
 
-- Insights are generated in English only; the UI is translated into 3 languages but the insight text is not.
-- The integration tests read whichever database `.env` points to; a dedicated test database in Docker is planned.
-- The World Bank client doesn't paginate, so only the 50 most recent years (1976–2025) are stored; this will be fixed in ingestion, followed by a re-run.
+- Insights are in English only, while the interface is translated into Italian and Spanish.
+- GDP is nominal (current US$); real GDP is not ingested yet, which is why insights don't draw economic conclusions.
+- For the Czech Republic and Poland, GDP data starts in 1990.
 
 ## Code access
 
